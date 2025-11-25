@@ -1,5 +1,5 @@
-from dam.core.database import DatabaseManager
 from dam.core.systems import system
+from dam.core.transaction import WorldTransaction
 from dam.models.core.entity import Entity
 from sqlalchemy.future import select
 
@@ -13,37 +13,36 @@ from dam_domarkx.utils.hashing import hash_workspace
 class WorkspaceVersioningSystem:
     """A system that automatically creates commits for modified workspaces."""
 
-    async def run(self, event: WorkspaceModified, db: DatabaseManager):
+    async def run(self, event: WorkspaceModified, tx: WorldTransaction):
         """Run the system."""
-        async with db.get_db_session() as session:
-            result = await session.execute(select(Workspace).where(Workspace.workspace_id == event.workspace_id))
-            workspace = result.scalars().first()
-            if workspace:
-                new_hash = await hash_workspace(workspace, db)
+        result = await tx.session.execute(select(Workspace).where(Workspace.workspace_id == event.workspace_id))
+        workspace = result.scalars().first()
+        if workspace:
+            new_hash = await hash_workspace(workspace, tx)
 
-                main_branch = (
-                    (
-                        await session.execute(
-                            select(Branch).where(Branch.workspace_id == workspace.workspace_id, Branch.name == "main")
-                        )
+            main_branch = (
+                (
+                    await tx.session.execute(
+                        select(Branch).where(Branch.workspace_id == workspace.workspace_id, Branch.name == "main")
                     )
+                )
+                .scalars()
+                .first()
+            )
+            if main_branch:
+                latest_commit = (
+                    (await tx.session.execute(select(Commit).where(Commit.commit_id == main_branch.commit_id)))
                     .scalars()
                     .first()
                 )
-                if main_branch:
-                    latest_commit = (
-                        (await session.execute(select(Commit).where(Commit.commit_id == main_branch.commit_id)))
-                        .scalars()
-                        .first()
+                if latest_commit and latest_commit.hash != new_hash:
+                    commit_entity = await tx.create_entity()
+                    new_commit = Commit(
+                        workspace_id=workspace.workspace_id,
+                        parent_id=main_branch.commit_id,
+                        hash=new_hash,
                     )
-                    if latest_commit and latest_commit.hash != new_hash:
-                        commit_entity = Entity()
-                        new_commit = Commit(
-                            workspace_id=workspace.workspace_id,
-                            parent_id=main_branch.commit_id,
-                            hash=new_hash,
-                        )
-                        new_commit.entity = commit_entity
-                        session.add(new_commit)
-                        main_branch.commit_id = new_commit.commit_id
-            await session.commit()
+                    new_commit.entity = commit_entity
+                    tx.session.add(new_commit)
+                    main_branch.commit_id = new_commit.commit_id
+        await tx.session.commit()
